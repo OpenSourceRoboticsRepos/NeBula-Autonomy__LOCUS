@@ -1,0 +1,67 @@
+#### Headless, CPU-only demo image for LOCUS 2.0 (RA-L 2022), lidar odometry on the NeBula
+#### odometry dataset C (Husky4, Satsop urban), evaluated against the released ground truth.
+####
+#### Layered on the upstream image built from docker/Dockerfile (osrf/ros:noetic-desktop-full +
+#### tmux/tmuxp/catkin_tools). This layer adds the missing build deps, the sibling repo
+#### common_nebula_slam (pinned), builds the catkin workspace in Release with 3 jobs, and installs
+#### evo + psutil for evaluation/profiling.
+####
+#### Build (from the repository root):
+####   docker build -f docker/Dockerfile -t osrr/nebula-autonomy__locus:upstream docker
+####   docker build -f docker/Dockerfile.demo -t osrr/nebula-autonomy__locus:demo .
+####
+#### Data (not bundled, ~6.5 GB for the default 10 lidar bags): see docker/fetch_dataset_C.sh,
+#### which pulls only the needed members out of the authors' Google-Drive mirror (Takeout zips)
+#### with HTTP range requests:
+####   bash docker/fetch_dataset_C.sh <data>/C_Husky4_Urban_Alpha1 10
+####
+#### Run the headless demo (rosbag play of the downloaded bags -> LOCUS -> evo APE/RPE vs ground
+#### truth + per-scan timing + CPU/RAM profile; prints "[demo] RESULT: PASS|FAIL"):
+####   docker run --rm --name osrr_locus --cpus=3 -e ROS_DOMAIN_ID=381 \
+####     -v <data>/C_Husky4_Urban_Alpha1:/data \
+####     osrr/nebula-autonomy__locus:demo
+#### Options (environment variables, see docker/demo/run_demo.sh):
+####   -e ROS_PORT=11681 (roscore port)  -e RATE=1.0 (bag rate)  -e NUM_THREADS=3
+####   -e NUM_VLP=2 (dataset C config uses 2 VLPs)  -e START=0  -e DURATION=<s, default: all bags>
+####   -e DROPS=1  (simulate wheel-odometry/IMU dropouts, like scripts/simulate_sensors_drops.py)
+#### Results are written to /data/locus_<RUN_NUMBER>/ (odometry.bag, timing bags, evo zips, report).
+
+FROM osrr/nebula-autonomy__locus:upstream
+
+SHELL ["/bin/bash", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -q -y --no-install-recommends \
+      ros-noetic-tf2-sensor-msgs ros-noetic-tf2-geometry-msgs ros-noetic-eigen-conversions \
+      ros-noetic-pcl-ros python3-psutil python3-scipy python3-matplotlib git \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /root/locus_ws
+# common_nebula_slam: core_msgs, frontend_utils, geometry_utils, parameter_utils, point_cloud_mapper
+RUN mkdir -p src && git clone https://github.com/NeBula-Autonomy/common_nebula_slam.git src/common_nebula_slam \
+    && git -C src/common_nebula_slam checkout f9aa0d97c8171214b525bb1b0fa148758026de73
+
+# only the catkin packages (so edits to docker/demo do not trigger a rebuild)
+COPY locus src/locus/locus
+COPY multithreaded_gicp src/locus/multithreaded_gicp
+COPY point_cloud_filter src/locus/point_cloud_filter
+COPY point_cloud_localization src/locus/point_cloud_localization
+COPY point_cloud_merger src/locus/point_cloud_merger
+COPY point_cloud_odometry src/locus/point_cloud_odometry
+COPY sensor_description src/locus/sensor_description
+RUN source /opt/ros/noetic/setup.bash \
+    && catkin init \
+    && catkin config --extend /opt/ros/noetic -DCMAKE_BUILD_TYPE=Release \
+    && catkin build -j3 -p1 --no-status --summarize locus point_cloud_merger \
+    && echo "source /root/locus_ws/devel/setup.bash" >> ~/.bashrc
+
+# evo for APE/RPE; numpy 1.20.3 is the newest that the system scipy 1.3.3 (np.typeDict) still
+# accepts and the oldest that evo 1.26 / pandas 2.0 accept.
+RUN pip3 install --no-cache-dir "numpy==1.20.3" "evo==1.26.0" "packaging"
+
+RUN mkdir -p /root/.ros
+COPY docker/demo /root/demo
+RUN chmod +x /root/demo/*.sh /root/demo/*.py
+
+ENV ROS_PORT=11681
+CMD ["/root/demo/run_demo.sh"]
